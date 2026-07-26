@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
 Bluesky Hashtag Set Scraper
-Collects unique co-occurring hashtag sets from posts matching seed hashtags.
+Outputs CSV + XLSX with hashtag sets written inline as:
+#python #ai #programming
 """
 
 import os
 import re
-import json
 import time
 from collections import defaultdict
 from atproto import Client
+import pandas as pd
 
 # ---------- Config from environment ----------
 HANDLE = os.environ["BSKY_HANDLE"]
@@ -18,13 +19,15 @@ SEED_RAW = os.environ["SEED_HASHTAGS"]
 TARGET_SETS = int(os.environ.get("TARGET_SETS", "10"))
 MIN_LIKES = int(os.environ.get("MIN_LIKES", "2"))
 MAX_POSTS_PER_SEED = int(os.environ.get("MAX_POSTS_PER_SEED", "50"))
-SORT = os.environ.get("SORT", "latest")  # latest | top
+SORT = os.environ.get("SORT", "latest")
 
 HASHTAG_RE = re.compile(r"#(\w+)", re.UNICODE)
+
 
 def extract_hashtags(text: str) -> set[str]:
     """Return lower-cased hashtags found in text (without #)."""
     return {m.group(1).lower() for m in HASHTAG_RE.finditer(text or "")}
+
 
 def main():
     seeds = [s.strip().lstrip("#").lower() for s in SEED_RAW.split(",") if s.strip()]
@@ -44,9 +47,9 @@ def main():
 
     # unique frozensets of hashtags that co-occurred
     collected_sets: set[frozenset[str]] = set()
-    # extra stats
+    # keep order of discovery + extra info
+    rows = []
     posts_examined = 0
-    posts_kept = 0
     hashtag_freq = defaultdict(int)
 
     for seed in seeds:
@@ -61,7 +64,7 @@ def main():
             limit = min(100, MAX_POSTS_PER_SEED - fetched_for_seed)
 
             params = {
-                "q": f"#{seed}",          # search by hashtag text
+                "q": f"#{seed}",
                 "limit": limit,
                 "sort": SORT,
             }
@@ -91,18 +94,29 @@ def main():
                 if len(tags) < 1:
                     continue
 
-                # keep only sets that actually contain the seed (optional safety)
+                # ensure the seed is present
                 if seed not in tags:
                     tags.add(seed)
 
                 tag_set = frozenset(tags)
                 if tag_set not in collected_sets:
                     collected_sets.add(tag_set)
-                    posts_kept += 1
+
+                    # format exactly as requested: #python #ai #programming
+                    inline = " ".join(f"#{t}" for t in sorted(tags))
+
+                    rows.append({
+                        "set_number": len(collected_sets),
+                        "hashtags": inline,
+                        "count": len(tags),
+                        "likes": like_count,
+                        "seed": f"#{seed}",
+                    })
+
                     for t in tags:
                         hashtag_freq[t] += 1
 
-                    print(f"  + set ({len(collected_sets)}/{TARGET_SETS}): {' '.join('#'+t for t in sorted(tags))}  [likes={like_count}]")
+                    print(f"  + set {len(collected_sets)}/{TARGET_SETS}: {inline}  [likes={like_count}]")
 
                     if len(collected_sets) >= TARGET_SETS:
                         break
@@ -112,37 +126,35 @@ def main():
             if not cursor:
                 break
 
-            time.sleep(0.8)  # polite rate-limit
+            time.sleep(0.8)
 
         print(f"  Finished #{seed}: examined {fetched_for_seed} posts")
 
-    # ---------- Output ----------
-    result = {
-        "meta": {
-            "seeds": seeds,
-            "target_sets": TARGET_SETS,
-            "min_likes": MIN_LIKES,
-            "max_posts_per_seed": MAX_POSTS_PER_SEED,
-            "sort": SORT,
-            "posts_examined": posts_examined,
-            "posts_kept": posts_kept,
-            "sets_collected": len(collected_sets),
-        },
-        "hashtag_sets": [sorted(list(s)) for s in collected_sets],
-        "hashtag_frequency": dict(sorted(hashtag_freq.items(), key=lambda x: -x[1])),
-    }
+    # ---------- Create DataFrame ----------
+    df = pd.DataFrame(rows)
 
-    with open("hashtag_sets.json", "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
+    # CSV
+    df.to_csv("hashtag_sets.csv", index=False, encoding="utf-8-sig")
 
+    # XLSX (nicer formatting)
+    with pd.ExcelWriter("hashtag_sets.xlsx", engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Hashtag Sets", index=False)
+
+        # also add a frequency sheet
+        freq_df = pd.DataFrame(
+            [{"hashtag": f"#{k}", "frequency": v} for k, v in sorted(hashtag_freq.items(), key=lambda x: -x[1])]
+        )
+        freq_df.to_excel(writer, sheet_name="Hashtag Frequency", index=False)
+
+    # Summary text
     summary_lines = [
         f"Collected {len(collected_sets)} unique hashtag sets",
         f"Posts examined : {posts_examined}",
-        f"Posts kept     : {posts_kept}",
+        f"Posts kept     : {len(rows)}",
         "",
         "Top hashtags by frequency:",
     ]
-    for tag, cnt in list(hashtag_freq.items())[:20]:
+    for tag, cnt in list(hashtag_freq.items())[:25]:
         summary_lines.append(f"  #{tag}: {cnt}")
 
     summary = "\n".join(summary_lines)
@@ -151,7 +163,11 @@ def main():
 
     print("\n" + "=" * 50)
     print(summary)
-    print("\nResults saved to hashtag_sets.json and summary.txt")
+    print("\nFiles created:")
+    print("  • hashtag_sets.csv")
+    print("  • hashtag_sets.xlsx  (two sheets)")
+    print("  • summary.txt")
+
 
 if __name__ == "__main__":
     main()
