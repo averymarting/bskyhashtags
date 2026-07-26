@@ -1,0 +1,70 @@
+name: Scrape Bluesky Hashtag Sets
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed_hashtags:
+        description: 'Comma-separated seed hashtags (without #). Example: ai,python,tech'
+        required: true
+        type: string
+      target_sets:
+        description: 'How many unique hashtag sets you want to collect'
+        required: true
+        default: '10'
+        type: string
+      min_likes:
+        description: 'Minimum likes a post must have'
+        required: true
+        default: '2'
+        type: string
+      max_posts_per_seed:
+        description: 'Max posts to fetch per seed hashtag (pagination limit)'
+        required: true
+        default: '50'
+        type: string
+      sort:
+        description: 'Sort order: latest or top'
+        required: true
+        default: 'latest'
+        type: choice
+        options:
+          - latest
+          - top
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install atproto==0.0.59  # pin a recent stable version
+
+      - name: Run scraper
+        env:
+          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
+          BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
+          SEED_HASHTAGS: ${{ inputs.seed_hashtags }}
+          TARGET_SETS: ${{ inputs.target_sets }}
+          MIN_LIKES: ${{ inputs.min_likes }}
+          MAX_POSTS_PER_SEED: ${{ inputs.max_posts_per_seed }}
+          SORT: ${{ inputs.sort }}
+        run: python scripts/scrape_hashtags.py
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: hashtag-sets-${{ github.run_id }}
+          path: |
+            hashtag_sets.json
+            summary.txt
+          retention-days: 14
