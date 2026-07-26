@@ -18,7 +18,7 @@ on:
         default: '2'
         type: string
       max_posts_per_seed:
-        description: 'Max posts to fetch per seed hashtag (pagination limit)'
+        description: 'Max posts to fetch per seed hashtag'
         required: true
         default: '50'
         type: string
@@ -47,7 +47,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install atproto==0.0.59  # pin a recent stable version
+          pip install atproto==0.0.59 pandas openpyxl
 
       - name: Run scraper
         env:
@@ -65,6 +65,7 @@ jobs:
         with:
           name: hashtag-sets-${{ github.run_id }}
           path: |
-            hashtag_sets.json
+            hashtag_sets.csv
+            hashtag_sets.xlsx
             summary.txt
           retention-days: 14
