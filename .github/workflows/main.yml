@@ -1,173 +1,71 @@
-#!/usr/bin/env python3
-"""
-Bluesky Hashtag Set Scraper
-Outputs CSV + XLSX with hashtag sets written inline as:
-#python #ai #programming
-"""
+name: Scrape Bluesky Hashtag Sets
 
-import os
-import re
-import time
-from collections import defaultdict
-from atproto import Client
-import pandas as pd
+on:
+  workflow_dispatch:
+    inputs:
+      seed_hashtags:
+        description: 'Comma-separated seed hashtags (without #). Example: ai,python,tech'
+        required: true
+        type: string
+      target_sets:
+        description: 'How many unique hashtag sets you want to collect'
+        required: true
+        default: '10'
+        type: string
+      min_likes:
+        description: 'Minimum likes a post must have'
+        required: true
+        default: '2'
+        type: string
+      max_posts_per_seed:
+        description: 'Max posts to fetch per seed hashtag'
+        required: true
+        default: '50'
+        type: string
+      sort:
+        description: 'Sort order: latest or top'
+        required: true
+        default: 'latest'
+        type: choice
+        options:
+          - latest
+          - top
 
-# ---------- Config from environment ----------
-HANDLE = os.environ["BSKY_HANDLE"]
-PASSWORD = os.environ["BSKY_APP_PASSWORD"]
-SEED_RAW = os.environ["SEED_HASHTAGS"]
-TARGET_SETS = int(os.environ.get("TARGET_SETS", "10"))
-MIN_LIKES = int(os.environ.get("MIN_LIKES", "2"))
-MAX_POSTS_PER_SEED = int(os.environ.get("MAX_POSTS_PER_SEED", "50"))
-SORT = os.environ.get("SORT", "latest")
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
-HASHTAG_RE = re.compile(r"#(\w+)", re.UNICODE)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-def extract_hashtags(text: str) -> set[str]:
-    """Return lower-cased hashtags found in text (without #)."""
-    return {m.group(1).lower() for m in HASHTAG_RE.finditer(text or "")}
+      - name: Install dependencies
+        run: |
+          pip install atproto==0.0.59 pandas openpyxl
 
+      - name: Run scraper
+        env:
+          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
+          BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
+          SEED_HASHTAGS: ${{ inputs.seed_hashtags }}
+          TARGET_SETS: ${{ inputs.target_sets }}
+          MIN_LIKES: ${{ inputs.min_likes }}
+          MAX_POSTS_PER_SEED: ${{ inputs.max_posts_per_seed }}
+          SORT: ${{ inputs.sort }}
+        run: python scripts/scrape_hashtags.py
 
-def main():
-    seeds = [s.strip().lstrip("#").lower() for s in SEED_RAW.split(",") if s.strip()]
-    if not seeds:
-        raise SystemExit("No seed hashtags provided")
-
-    print(f"Seeds          : {seeds}")
-    print(f"Target sets    : {TARGET_SETS}")
-    print(f"Min likes      : {MIN_LIKES}")
-    print(f"Max posts/seed : {MAX_POSTS_PER_SEED}")
-    print(f"Sort           : {SORT}")
-    print("-" * 50)
-
-    client = Client()
-    client.login(HANDLE, PASSWORD)
-    print(f"Logged in as {HANDLE}")
-
-    # unique frozensets of hashtags that co-occurred
-    collected_sets: set[frozenset[str]] = set()
-    # keep order of discovery + extra info
-    rows = []
-    posts_examined = 0
-    hashtag_freq = defaultdict(int)
-
-    for seed in seeds:
-        if len(collected_sets) >= TARGET_SETS:
-            break
-
-        print(f"\n=== Fetching posts for #{seed} ===")
-        cursor = None
-        fetched_for_seed = 0
-
-        while fetched_for_seed < MAX_POSTS_PER_SEED and len(collected_sets) < TARGET_SETS:
-            limit = min(100, MAX_POSTS_PER_SEED - fetched_for_seed)
-
-            params = {
-                "q": f"#{seed}",
-                "limit": limit,
-                "sort": SORT,
-            }
-            if cursor:
-                params["cursor"] = cursor
-
-            try:
-                resp = client.app.bsky.feed.search_posts(params)
-            except Exception as e:
-                print(f"  API error: {e}")
-                break
-
-            if not resp.posts:
-                print("  No more posts")
-                break
-
-            for post_view in resp.posts:
-                posts_examined += 1
-                like_count = post_view.like_count or 0
-
-                if like_count < MIN_LIKES:
-                    continue
-
-                text = post_view.record.text if post_view.record else ""
-                tags = extract_hashtags(text)
-
-                if len(tags) < 1:
-                    continue
-
-                # ensure the seed is present
-                if seed not in tags:
-                    tags.add(seed)
-
-                tag_set = frozenset(tags)
-                if tag_set not in collected_sets:
-                    collected_sets.add(tag_set)
-
-                    # format exactly as requested: #python #ai #programming
-                    inline = " ".join(f"#{t}" for t in sorted(tags))
-
-                    rows.append({
-                        "set_number": len(collected_sets),
-                        "hashtags": inline,
-                        "count": len(tags),
-                        "likes": like_count,
-                        "seed": f"#{seed}",
-                    })
-
-                    for t in tags:
-                        hashtag_freq[t] += 1
-
-                    print(f"  + set {len(collected_sets)}/{TARGET_SETS}: {inline}  [likes={like_count}]")
-
-                    if len(collected_sets) >= TARGET_SETS:
-                        break
-
-            fetched_for_seed += len(resp.posts)
-            cursor = resp.cursor
-            if not cursor:
-                break
-
-            time.sleep(0.8)
-
-        print(f"  Finished #{seed}: examined {fetched_for_seed} posts")
-
-    # ---------- Create DataFrame ----------
-    df = pd.DataFrame(rows)
-
-    # CSV
-    df.to_csv("hashtag_sets.csv", index=False, encoding="utf-8-sig")
-
-    # XLSX (nicer formatting)
-    with pd.ExcelWriter("hashtag_sets.xlsx", engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="Hashtag Sets", index=False)
-
-        # also add a frequency sheet
-        freq_df = pd.DataFrame(
-            [{"hashtag": f"#{k}", "frequency": v} for k, v in sorted(hashtag_freq.items(), key=lambda x: -x[1])]
-        )
-        freq_df.to_excel(writer, sheet_name="Hashtag Frequency", index=False)
-
-    # Summary text
-    summary_lines = [
-        f"Collected {len(collected_sets)} unique hashtag sets",
-        f"Posts examined : {posts_examined}",
-        f"Posts kept     : {len(rows)}",
-        "",
-        "Top hashtags by frequency:",
-    ]
-    for tag, cnt in list(hashtag_freq.items())[:25]:
-        summary_lines.append(f"  #{tag}: {cnt}")
-
-    summary = "\n".join(summary_lines)
-    with open("summary.txt", "w", encoding="utf-8") as f:
-        f.write(summary)
-
-    print("\n" + "=" * 50)
-    print(summary)
-    print("\nFiles created:")
-    print("  • hashtag_sets.csv")
-    print("  • hashtag_sets.xlsx  (two sheets)")
-    print("  • summary.txt")
-
-
-if __name__ == "__main__":
-    main()
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: hashtag-sets-${{ github.run_id }}
+          path: |
+            hashtag_sets.csv
+            hashtag_sets.xlsx
+            summary.txt
+          retention-days: 14
