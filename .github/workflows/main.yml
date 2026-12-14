@@ -49,6 +49,23 @@ jobs:
         run: |
           pip install atproto==0.0.59 pandas openpyxl
 
+      - name: Check secrets are present (no values printed)
+        env:
+          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
+          BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
+        run: |
+          H="$(printf '%s' "$BSKY_HANDLE" | tr -d '[:space:]')"
+          P="$(printf '%s' "$BSKY_APP_PASSWORD" | tr -d '[:space:]')"
+          echo "Handle length   : ${#H}"
+          echo "Password length : ${#P} (app passwords are 19 chars: xxxx-xxxx-xxxx-xxxx)"
+          if [ -z "$H" ] || [ -z "$P" ]; then
+            echo "::error::BSKY_HANDLE or BSKY_APP_PASSWORD is empty. Add them as Repository secrets with exactly these names."
+            exit 1
+          fi
+          case "$H" in
+            @*) echo "::warning::Handle starts with '@' (the script strips it, but better to remove it)." ;;
+          esac
+
       - name: Run scraper
         env:
           BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
@@ -61,6 +78,7 @@ jobs:
         run: python scripts/scrape_hashtags.py
 
       - name: Upload results
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: hashtag-sets-${{ github.run_id }}
@@ -68,4 +86,5 @@ jobs:
             hashtag_sets.csv
             hashtag_sets.xlsx
             summary.txt
+          if-no-files-found: warn
           retention-days: 14
