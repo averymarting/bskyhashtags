@@ -9,17 +9,18 @@ import os
 import re
 import time
 from collections import defaultdict
-from atproto import Client
+
 import pandas as pd
+from atproto import Client
 
 # ---------- Config from environment ----------
-HANDLE = os.environ["BSKY_HANDLE"]
-PASSWORD = os.environ["BSKY_APP_PASSWORD"]
-SEED_RAW = os.environ["SEED_HASHTAGS"]
-TARGET_SETS = int(os.environ.get("TARGET_SETS", "10"))
-MIN_LIKES = int(os.environ.get("MIN_LIKES", "2"))
-MAX_POSTS_PER_SEED = int(os.environ.get("MAX_POSTS_PER_SEED", "50"))
-SORT = os.environ.get("SORT", "latest")
+HANDLE = os.environ.get("BSKY_HANDLE", "").strip().lstrip("@")
+PASSWORD = os.environ.get("BSKY_APP_PASSWORD", "").strip()
+SEED_RAW = os.environ.get("SEED_HASHTAGS", "")
+TARGET_SETS = int(os.environ.get("TARGET_SETS", "10") or "10")
+MIN_LIKES = int(os.environ.get("MIN_LIKES", "2") or "2")
+MAX_POSTS_PER_SEED = int(os.environ.get("MAX_POSTS_PER_SEED", "50") or "50")
+SORT = os.environ.get("SORT", "latest") or "latest"
 
 HASHTAG_RE = re.compile(r"#(\w+)", re.UNICODE)
 
@@ -27,6 +28,28 @@ HASHTAG_RE = re.compile(r"#(\w+)", re.UNICODE)
 def extract_hashtags(text: str) -> set[str]:
     """Return lower-cased hashtags found in text (without #)."""
     return {m.group(1).lower() for m in HASHTAG_RE.finditer(text or "")}
+
+
+def login() -> Client:
+    if not HANDLE or not PASSWORD:
+        raise SystemExit(
+            "BSKY_HANDLE or BSKY_APP_PASSWORD is empty.\n"
+            "Add them under Settings -> Secrets and variables -> Actions -> "
+            "Repository secrets (names must match exactly)."
+        )
+
+    client = Client()
+    try:
+        client.login(HANDLE, PASSWORD)
+    except Exception as e:
+        raise SystemExit(
+            f"Login failed for handle '{HANDLE}' (password length {len(PASSWORD)}): {e}\n"
+            "Check: handle has no '@' (e.g. name.bsky.social), and the password is an "
+            "App Password (xxxx-xxxx-xxxx-xxxx, 19 chars), not your main password.\n"
+            "Bluesky allows only ~10 failed logins per 24h, so don't re-run repeatedly."
+        )
+    print(f"Logged in as {HANDLE}")
+    return client
 
 
 def main():
@@ -41,13 +64,10 @@ def main():
     print(f"Sort           : {SORT}")
     print("-" * 50)
 
-    client = Client()
-    client.login(HANDLE, PASSWORD)
-    print(f"Logged in as {HANDLE}")
+    client = login()
 
     # unique frozensets of hashtags that co-occurred
     collected_sets: set[frozenset[str]] = set()
-    # keep order of discovery + extra info
     rows = []
     posts_examined = 0
     hashtag_freq = defaultdict(int)
@@ -88,38 +108,38 @@ def main():
                 if like_count < MIN_LIKES:
                     continue
 
-                text = post_view.record.text if post_view.record else ""
+                text = getattr(post_view.record, "text", "") if post_view.record else ""
                 tags = extract_hashtags(text)
 
-                if len(tags) < 1:
+                if not tags:
                     continue
 
                 # ensure the seed is present
-                if seed not in tags:
-                    tags.add(seed)
+                tags.add(seed)
 
                 tag_set = frozenset(tags)
-                if tag_set not in collected_sets:
-                    collected_sets.add(tag_set)
+                if tag_set in collected_sets:
+                    continue
+                collected_sets.add(tag_set)
 
-                    # format exactly as requested: #python #ai #programming
-                    inline = " ".join(f"#{t}" for t in sorted(tags))
+                # format exactly as requested: #python #ai #programming
+                inline = " ".join(f"#{t}" for t in sorted(tags))
 
-                    rows.append({
-                        "set_number": len(collected_sets),
-                        "hashtags": inline,
-                        "count": len(tags),
-                        "likes": like_count,
-                        "seed": f"#{seed}",
-                    })
+                rows.append({
+                    "set_number": len(collected_sets),
+                    "hashtags": inline,
+                    "count": len(tags),
+                    "likes": like_count,
+                    "seed": f"#{seed}",
+                })
 
-                    for t in tags:
-                        hashtag_freq[t] += 1
+                for t in tags:
+                    hashtag_freq[t] += 1
 
-                    print(f"  + set {len(collected_sets)}/{TARGET_SETS}: {inline}  [likes={like_count}]")
+                print(f"  + set {len(collected_sets)}/{TARGET_SETS}: {inline}  [likes={like_count}]")
 
-                    if len(collected_sets) >= TARGET_SETS:
-                        break
+                if len(collected_sets) >= TARGET_SETS:
+                    break
 
             fetched_for_seed += len(resp.posts)
             cursor = resp.cursor
@@ -131,30 +151,33 @@ def main():
         print(f"  Finished #{seed}: examined {fetched_for_seed} posts")
 
     # ---------- Create DataFrame ----------
-    df = pd.DataFrame(rows)
+    columns = ["set_number", "hashtags", "count", "likes", "seed"]
+    df = pd.DataFrame(rows, columns=columns)
 
     # CSV
     df.to_csv("hashtag_sets.csv", index=False, encoding="utf-8-sig")
 
-    # XLSX (nicer formatting)
+    # XLSX with a frequency sheet
+    freq_df = pd.DataFrame(
+        [
+            {"hashtag": f"#{k}", "frequency": v}
+            for k, v in sorted(hashtag_freq.items(), key=lambda x: -x[1])
+        ],
+        columns=["hashtag", "frequency"],
+    )
     with pd.ExcelWriter("hashtag_sets.xlsx", engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name="Hashtag Sets", index=False)
-
-        # also add a frequency sheet
-        freq_df = pd.DataFrame(
-            [{"hashtag": f"#{k}", "frequency": v} for k, v in sorted(hashtag_freq.items(), key=lambda x: -x[1])]
-        )
         freq_df.to_excel(writer, sheet_name="Hashtag Frequency", index=False)
 
     # Summary text
     summary_lines = [
         f"Collected {len(collected_sets)} unique hashtag sets",
         f"Posts examined : {posts_examined}",
-        f"Posts kept     : {len(rows)}",
+        f"Sets kept      : {len(rows)}",
         "",
         "Top hashtags by frequency:",
     ]
-    for tag, cnt in list(hashtag_freq.items())[:25]:
+    for tag, cnt in sorted(hashtag_freq.items(), key=lambda x: -x[1])[:25]:
         summary_lines.append(f"  #{tag}: {cnt}")
 
     summary = "\n".join(summary_lines)
@@ -164,9 +187,9 @@ def main():
     print("\n" + "=" * 50)
     print(summary)
     print("\nFiles created:")
-    print("  • hashtag_sets.csv")
-    print("  • hashtag_sets.xlsx  (two sheets)")
-    print("  • summary.txt")
+    print("  - hashtag_sets.csv")
+    print("  - hashtag_sets.xlsx  (two sheets)")
+    print("  - summary.txt")
 
 
 if __name__ == "__main__":
